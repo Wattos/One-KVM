@@ -103,6 +103,14 @@ jobs:
           npm install
           npm run build
 
+      # Workaround (CI workspace only): the x86_64 cross image installs libyuv as .a AND .so under /usr/local.
+      # The pkg-config crate never links a library from below /usr statically (/usr/local counts as a system
+      # root), so LIBYUV_STATIC=1 is ignored and the binary needs libyuv.so, which the runtime image does not
+      # have ("libyuv.so: cannot open shared object file"). Removing the .so, as build-native.sh already does
+      # for OpenWrt, makes the linker use the static archive. Drop this once upstream fixes it.
+      - name: Link libyuv statically
+        run: echo 'RUN rm -f /usr/local/lib/libyuv.so*' >> build/cross/Dockerfile.x86_64
+
       - name: Build linux/amd64 binary
         run: bash build/build-images.sh x86_64
 
@@ -129,5 +137,12 @@ jobs:
           } >> build/Dockerfile.runtime
           ./build/package-docker.sh --platform linux/amd64 --registry "${IMAGE%/*}" --image-name "${IMAGE##*/}" \
             --tag "sha-${SHA:0:12}" --push
+          # smoke test before :latest moves (hosts auto-update from :latest): all shared libraries resolve and
+          # the binary starts
+          docker pull -q "$IMAGE:sha-${SHA:0:12}"
+          if docker run --rm --entrypoint ldd "$IMAGE:sha-${SHA:0:12}" /usr/bin/one-kvm | grep 'not found'; then
+            echo "::error::missing shared libraries, :latest not updated"; exit 1
+          fi
+          docker run --rm --entrypoint /usr/bin/one-kvm "$IMAGE:sha-${SHA:0:12}" --version
           docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:sha-${SHA:0:12}"
           echo "published $IMAGE:sha-${SHA:0:12} and $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"
