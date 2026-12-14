@@ -1,0 +1,148 @@
+# Fork-only: publish a linux/amd64 image of the multi-target branch to ghcr.io/wattos/one-kvm.
+# Upstream's docker.yml (Docker Hub/Aliyun, tags v*) is left untouched so the fork stays easy to rebase.
+#
+# Why polling instead of "on: push: branches: [multi-target]": a push event only runs workflows that are in the
+# pushed commit, so that trigger would need this file on multi-target, the head of upstream PR #340. Instead this
+# workflow lives on the fork's default branch and checks every hour whether multi-target has a commit without an
+# image (a cheap ls-remote + manifest lookup), and builds it if so.
+#
+# Tags: latest (always the newest build of SOURCE_REF) and sha-<12 hex> (the source commit).
+# Consumers: the kvm host (Fedora CoreOS, podman Quadlet with AutoUpdate=registry) pulls :latest.
+name: GHCR image
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or sha to build
+        required: false
+        default: multi-target
+      force:
+        description: Build even if an image for this commit exists
+        required: false
+        default: false
+        type: boolean
+  push:
+    paths:
+      - .github/workflows/ghcr.yml
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-image
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/${{ github.repository_owner }}/one-kvm
+  SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'multi-target' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+      build: ${{ steps.src.outputs.build }}
+    steps:
+      - name: Resolve source commit and look for an existing image
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.force) }}
+        run: |
+          set -euo pipefail
+          IMAGE=${IMAGE,,}
+          sha=$(gh api "repos/${{ github.repository }}/commits/${SOURCE_REF}" --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null
+          if [ "$FORCE" != true ] && docker manifest inspect "$IMAGE:sha-${sha:0:12}" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE:sha-${sha:0:12} exists, nothing to do"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "building $SOURCE_REF at $sha"
+          fi
+
+  image:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ghcr-x86_64
+          key: ${{ hashFiles('Cross.toml', 'build/cross/**') }}
+          cache-all-crates: true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip xz-utils
+          cargo install cross --version 0.2.5 --locked
+
+      - name: Build frontend
+        working-directory: web
+        run: |
+          npm install
+          npm run build
+
+      # Workaround (CI workspace only): the x86_64 cross image installs libyuv as .a AND .so under /usr/local.
+      # The pkg-config crate never links a library from below /usr statically (/usr/local counts as a system
+      # root), so LIBYUV_STATIC=1 is ignored and the binary needs libyuv.so, which the runtime image does not
+      # have ("libyuv.so: cannot open shared object file"). Removing the .so, as build-native.sh already does
+      # for OpenWrt, makes the linker use the static archive. Drop this once upstream fixes it.
+      - name: Link libyuv statically
+        run: echo 'RUN rm -f /usr/local/lib/libyuv.so*' >> build/cross/Dockerfile.x86_64
+
+      - name: Build linux/amd64 binary
+        run: bash build/build-images.sh x86_64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish image
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          IMAGE=${IMAGE,,}
+          # Link the package to this repository (only in the CI workspace; the committed Dockerfile stays upstream's)
+          {
+            echo "LABEL org.opencontainers.image.source=\"https://github.com/${{ github.repository }}\""
+            echo "LABEL org.opencontainers.image.revision=\"$SHA\""
+            echo "LABEL org.opencontainers.image.description=\"One-KVM, ${SOURCE_REF} branch of ${{ github.repository }}\""
+          } >> build/Dockerfile.runtime
+          ./build/package-docker.sh --platform linux/amd64 --registry "${IMAGE%/*}" --image-name "${IMAGE##*/}" \
+            --tag "sha-${SHA:0:12}" --push
+          # smoke test before :latest moves (hosts auto-update from :latest): all shared libraries resolve and
+          # the binary starts
+          docker pull -q "$IMAGE:sha-${SHA:0:12}"
+          if docker run --rm --entrypoint ldd "$IMAGE:sha-${SHA:0:12}" /usr/bin/one-kvm | grep 'not found'; then
+            echo "::error::missing shared libraries, :latest not updated"; exit 1
+          fi
+          docker run --rm --entrypoint /usr/bin/one-kvm "$IMAGE:sha-${SHA:0:12}" --version
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:sha-${SHA:0:12}"
+          echo "published $IMAGE:sha-${SHA:0:12} and $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"
